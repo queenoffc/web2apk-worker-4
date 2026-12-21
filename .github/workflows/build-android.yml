@@ -1,0 +1,258 @@
+# build-android.yml
+# ─────────────────────────────────────────────────────────────────────────
+# Dipakai worker GitHub Actions bot QUEEN WEB2APK untuk mode:
+#   - URL  -> APK  (project native diambil dari gh-template/android-native)
+#   - ZIP  -> APK  (project ZIP berisi gradlew / Android Gradle)
+#
+# Nama file ini HARUS build-android.yml karena bot memanggilnya lewat
+# /actions/workflows/build-android.yml/dispatches (lihat worker/githubWorker.js).
+#
+# Artifact hasil build HARUS bernama `apk-<jobId>` supaya bot bisa
+# mengunduhnya (worker mencari artifact dengan nama tersebut lebih dulu).
+
+name: build-android
+run-name: android-${{ inputs.jobId }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: ID job dari bot
+        required: true
+        type: string
+      userId:
+        description: ID user Telegram
+        required: false
+        type: string
+      payload:
+        description: JSON payload dari bot
+        required: false
+        type: string
+        default: '{}'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # CATATAN: action android-actions/setup-android@v3 DIPENSIUNKAN di sini.
+      # Action itu meminta paket 'tools' yang sudah DIHAPUS dari repo Google,
+      # sehingga langkahnya gagal dengan:
+      #   Warning: Failed to find package 'tools'
+      #   Error: ... sdkmanager ... failed with exit code 1
+      # Runner GitHub sudah menyediakan Android SDK (ANDROID_HOME sudah diisi),
+      # jadi cukup pasang lisensi + paket yang memang ada.
+      - name: Setup Android SDK (SDK bawaan runner)
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+          if [ -d "$SDK" ]; then
+            export ANDROID_HOME="$SDK"
+            export ANDROID_SDK_ROOT="$SDK"
+            echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          fi
+
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          echo "sdkmanager: ${SDKMGR:-tidak ditemukan}"
+
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            # Paket yang BENAR-BENAR ada di repo Google (jangan pernah 'tools').
+            "$SDKMGR" "platform-tools" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 \
+              || "$SDKMGR" "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null 2>&1 \
+              || "$SDKMGR" "platform-tools" >/dev/null 2>&1 \
+              || true
+          fi
+
+          echo "--- platform terpasang ---"
+          ls "$SDK/platforms" 2>/dev/null || true
+          echo "--- build-tools terpasang ---"
+          ls "$SDK/build-tools" 2>/dev/null || true
+
+      # Cache Gradle: build kedua dan seterusnya jauh lebih cepat karena
+      # dependency + hasil task tidak diunduh/dikerjakan ulang.
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('gh-template/android-native/**/*.gradle*', 'gh-template/android-native/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Siapkan project
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          PAYLOAD: ${{ inputs.payload }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/prepare-project.js
+
+      # [ANDROIDX-GUARD-v1] Banyak base (terutama "phising"/template lama)
+      # belum punya android.useAndroidX di gradle.properties. Tanpa ini Gradle
+      # gagal: "Configuration contains AndroidX dependencies but the
+      # android.useAndroidX property is not enabled". Ditambahkan otomatis di
+      # sini supaya build tidak gagal karena satu baris properti.
+      - name: Pastikan AndroidX aktif
+        run: |
+          set -e
+          # [ANDROIDX-GUARD-v2] Tulis ke SEMUA gradle.properties project + global.
+          # Error yang dicegah:
+          #   "AndroidX must be enabled when Jetifier is enabled."
+          paksa_properti() {
+            F="$1"
+            [ -f "$F" ] || return 0
+            touch "$F"
+            # [DSH-DEXPROP-v1] opsi ini DIHAPUS di AGP 8.3+ -> build gagal
+            sed -i -E "/^[[:space:]]*android\.enableDexingArtifactTransform[[:space:]]*=/d" "$F"
+            sed -i -E "/^[[:space:]]*android\.useAndroidX[[:space:]]*=/d" "$F"
+            sed -i -E "/^[[:space:]]*android\.enableJetifier[[:space:]]*=/d" "$F"
+            printf "\nandroid.useAndroidX=true\nandroid.enableJetifier=true\n" >> "$F"
+            echo "--- $F ---"
+            grep -E "android\.(useAndroidX|enableJetifier)" "$F" || true
+          }
+
+          JUMLAH=0
+          while IFS= read -r -d '' F; do
+            paksa_properti "$F"
+            JUMLAH=$((JUMLAH + 1))
+          done < <(find work/project -maxdepth 5 -name "gradle.properties" -type f -print0 2>/dev/null)
+
+          mkdir -p "$HOME/.gradle"
+          paksa_properti "$HOME/.gradle/gradle.properties"
+
+          if [ "$JUMLAH" -eq 0 ]; then
+            echo "PERINGATAN: tidak ada gradle.properties di project; properti global tetap dipakai."
+          else
+            echo "gradle.properties diperbaiki: $JUMLAH file + global"
+          fi
+      # [SDK-AUTO-v1] Pasang SDK platform, build-tools, dan NDK sesuai yang
+      # diminta project (compileSdk / buildToolsVersion / ndkVersion).
+      - name: Deteksi SDK & NDK project
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          if [ -z "$SDKMGR" ]; then echo "sdkmanager tidak ditemukan, lewati"; exit 0; fi
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          APPL="$(find work/project -maxdepth 5 \( -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" \) -type f | head -1 || true)"
+          echo "build file: ${APPL:-tidak ada}"
+          if [ -n "$APPL" ]; then
+            CS="$(grep -oE "compileSdk(Version)?[[:space:]]*=?[[:space:]]*[0-9]+" "$APPL" | grep -oE "[0-9]+" | tail -1 || true)"
+            BT="$(grep -oE "buildToolsVersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+" "$APPL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)"
+            NDK="$(grep -oE "ndkVersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+" "$APPL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)"
+            echo "compileSdk=${CS:-?} buildTools=${BT:-?} ndk=${NDK:-?}"
+            if [ -n "$CS" ]; then
+              "$SDKMGR" "platforms;android-$CS" >/dev/null 2>&1 || echo "platform android-$CS gagal dipasang"
+              "$SDKMGR" "build-tools;$CS.0.0" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$BT" ]; then "$SDKMGR" "build-tools;$BT" >/dev/null 2>&1 || echo "build-tools $BT gagal dipasang"; fi
+            if [ -n "$NDK" ]; then "$SDKMGR" "ndk;$NDK" >/dev/null 2>&1 || echo "NDK $NDK gagal dipasang"; fi
+          fi
+          echo "--- platforms ---"; ls "$SDK/platforms" 2>/dev/null || true
+          echo "--- build-tools ---"; ls "$SDK/build-tools" 2>/dev/null || true
+          echo "--- ndk ---"; ls "$SDK/ndk" 2>/dev/null || true
+      # [DSH-GH-MEM-v1] Daemon Gradle mati di runner 7GB (OOM/Killed):
+      # "Gradle build daemon disappeared unexpectedly". Batasi memori + worker.
+      - name: Setelan memori Gradle (runner 7GB)
+        run: |
+          set -e
+          ROOT="work/project"
+          [ -f "$ROOT/pubspec.yaml" ] || { G="$(find work/project -maxdepth 3 -name gradlew -type f -print -quit || true)"; [ -n "$G" ] && ROOT="$(dirname "$G")"; }
+          for F in "$ROOT/android/gradle.properties" "$ROOT/gradle.properties"; do
+            [ -f "$F" ] || continue
+            sed -i -E "/^[[:space:]]*org\.gradle\.(jvmargs|daemon|workers\.max|parallel|vfs\.watch|caching)[[:space:]]*=/d" "$F" || true
+            sed -i -E "/^[[:space:]]*kotlin\.compiler\.execution\.strategy[[:space:]]*=/d" "$F" || true
+            printf "\norg.gradle.daemon=false\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\norg.gradle.workers.max=2\norg.gradle.parallel=false\norg.gradle.vfs.watch=false\nkotlin.compiler.execution.strategy=in-process\n" >> "$F"
+            echo "--- $F ---"; grep -E "org.gradle|kotlin.compiler" "$F" || true
+          done
+      - name: Build APK
+        env:
+          BUILD_TYPE: ${{ fromJSON(inputs.payload).buildType }}
+        run: |
+          set -e
+          cd work/project
+
+          # [BUILD-ROOT-v1] gradlew bisa berada di subfolder (project Flutter punya
+          # gradlew di android/). Cari dulu, baru build dari folder itu.
+          GRADLE="$(find . -maxdepth 3 -name gradlew -type f | head -1 || true)"
+          if [ -n "$GRADLE" ]; then
+            cd "$(dirname "$GRADLE")"
+            chmod +x gradlew
+            VARIANT="assembleRelease"
+            if [ "$BUILD_TYPE" = "debug" ]; then VARIANT="assembleDebug"; fi
+            echo "🚀 Gradle: $(pwd)"
+            # [DSH-MVN-RETRY-v1] retry 429 / gagal unduh artifact
+            set +e
+            NG=1
+            while [ "$NG" -le 3 ]; do
+              ./gradlew "$VARIANT" --no-daemon --stacktrace --build-cache -Pandroid.useAndroidX=true -Pandroid.enableJetifier=true 2>&1 | tee /tmp/native_build.log
+              NS=${PIPESTATUS[0]}
+              if [ "$NS" -eq 0 ]; then break; fi
+              if grep -qiE "429|Too Many Requests|Could not (GET|download|resolve)" /tmp/native_build.log && [ "$NG" -lt 3 ]; then
+                echo "Maven 429/jaringan - coba lagi ${NG}/3..."; sleep $((NG * 20)); NG=$((NG + 1)); continue
+              fi
+              break
+            done
+            set -e
+            exit "$NS"
+          elif [ -f pubspec.yaml ] || [ -n "$(find . -maxdepth 3 -name pubspec.yaml -print -quit)" ]; then
+            # [BUILD-ROOT-v1] ternyata project Flutter yang dikirim ke workflow android
+            CAND="$(find . -maxdepth 3 -name pubspec.yaml -print -quit)"
+            cd "$(dirname "$CAND")"
+            echo "🔥 Flutter fallback: $(pwd)"
+            flutter pub get
+            # [DSH-MVN-RETRY-v1] retry 429 / gagal unduh artifact
+            set +e
+            NG=1
+            while [ "$NG" -le 3 ]; do
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                flutter build apk --debug 2>&1 | tee /tmp/native_build.log
+              else
+                flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee /tmp/native_build.log
+              fi
+              NS=${PIPESTATUS[0]}
+              if [ "$NS" -eq 0 ]; then break; fi
+              if grep -qiE "429|Too Many Requests|Gradle threw an error while downloading artifacts|Could not (GET|download|resolve)" /tmp/native_build.log && [ "$NG" -lt 3 ]; then
+                echo "Maven 429/jaringan - coba lagi ${NG}/3..."; sleep $((NG * 20)); NG=$((NG + 1)); continue
+              fi
+              break
+            done
+            set -e
+            exit "$NS"
+          else
+            echo "❌ ERROR: gradlew maupun pubspec.yaml tidak ditemukan"
+            ls -la
+            exit 1
+          fi
+
+      - name: Kumpulkan APK
+        run: |
+          set -e
+          mkdir -p out
+          find work/project -name "*.apk" -not -name "*-unsigned.apk" -exec cp {} out/ \;
+          ls -la out
+          test "$(ls -1 out/*.apk 2>/dev/null | wc -l)" -gt 0 || { echo "Tidak ada APK hasil build"; exit 1; }
+
+      - name: Upload artifact (nama wajib apk-<jobId>)
+        uses: actions/upload-artifact@v6
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 3
