@@ -1,0 +1,321 @@
+# build-flutter.yml
+# ─────────────────────────────────────────────────────────────────────────
+# Dipakai worker GitHub Actions bot QUEEN WEB2APK untuk mode ZIP -> APK
+# dengan project Flutter (ada pubspec.yaml). Nama file ini HARUS
+# build-flutter.yml (lihat worker/githubWorker.js).
+#
+# Artifact hasil build HARUS bernama `apk-<jobId>`.
+
+name: build-flutter
+run-name: flutter-${{ inputs.jobId }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: ID job dari bot
+        required: true
+        type: string
+      userId:
+        description: ID user Telegram
+        required: false
+        type: string
+      payload:
+        description: JSON payload dari bot
+        required: false
+        type: string
+        default: '{}'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Lisensi Android SDK + platform yang dipakai template. Tanpa ini, Gradle
+      # bisa gagal saat harus mengunduh platform (lisensi belum diterima).
+      # Tidak memakai android-actions/setup-android karena action itu meminta
+      # paket 'tools' yang sudah dihapus dari repo Google.
+      - name: Siapkan Android SDK
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "platform-tools" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 \
+              || "$SDKMGR" "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null 2>&1 \
+              || true
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        # [FLUTTER-PIN-v1] JANGAN pakai "stable" tanpa versi. Flutter 3.50.x
+        # mewajibkan Gradle >= 9.3.1 dan memakai API AGP baru, sehingga project
+        # dengan AGP lama gagal: "ApplicationExtension.getDefaultConfig()".
+        # Versi dipatok (default 3.41.9) dan bisa dioverride lewat
+        # Settings -> Variables -> FLUTTER_VERSION di repo GitHub.
+        with:
+          flutter-version: ${{ vars.FLUTTER_VERSION || '3.41.9' }}
+          cache: true
+
+      # Cache Gradle (dependency AndroidX/AGP) supaya tidak diunduh ulang.
+      - name: Cache Gradle
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-flutter-${{ runner.os }}-${{ hashFiles('work/project/**/*.gradle*', 'work/project/**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-flutter-${{ runner.os }}-
+
+      - name: Siapkan project
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          PAYLOAD: ${{ inputs.payload }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node .github/scripts/prepare-project.js
+
+      # NDK: plugin seperti jni/speech_to_text kadang minta NDK lebih baru
+      # daripada yang dipakai project ("configured with Android NDK 27..., but
+      # jni requires 28.2.13676358"). Di sini NDK disamakan + ndkVersion di
+      # build.gradle(.kts) ikut disetel. Ganti versinya lewat env
+      # ANDROID_NDK_VERSION saat dispatch kalau perlu.
+      # [SDK-AUTO-v1] Pasang SDK platform, build-tools, dan NDK sesuai yang
+      # diminta project (compileSdk / buildToolsVersion / ndkVersion).
+      # Ini membuat worker GitHub bisa membangun base lama maupun baru.
+      - name: Deteksi SDK & NDK project
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          if [ -z "$SDKMGR" ]; then echo "sdkmanager tidak ditemukan, lewati"; exit 0; fi
+          yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+
+          APPL="$(find work/project -maxdepth 5 \( -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" \) -type f | head -1 || true)"
+          echo "build file: ${APPL:-tidak ada}"
+
+          if [ -n "$APPL" ]; then
+            CS="$(grep -oE "compileSdk(Version)?[[:space:]]*=?[[:space:]]*[0-9]+" "$APPL" | grep -oE "[0-9]+" | tail -1 || true)"
+            BT="$(grep -oE "buildToolsVersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+" "$APPL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)"
+            NDK="$(grep -oE "ndkVersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+" "$APPL" | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1 || true)"
+            echo "compileSdk=${CS:-?} buildTools=${BT:-?} ndk=${NDK:-?}"
+
+            if [ -n "$CS" ]; then
+              "$SDKMGR" "platforms;android-$CS" >/dev/null 2>&1 || echo "platform android-$CS gagal dipasang"
+              "$SDKMGR" "build-tools;$CS.0.0" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$BT" ]; then "$SDKMGR" "build-tools;$BT" >/dev/null 2>&1 || echo "build-tools $BT gagal dipasang"; fi
+            if [ -n "$NDK" ]; then "$SDKMGR" "ndk;$NDK" >/dev/null 2>&1 || echo "NDK $NDK gagal dipasang"; fi
+          fi
+
+          echo "--- platforms ---"; ls "$SDK/platforms" 2>/dev/null || true
+          echo "--- build-tools ---"; ls "$SDK/build-tools" 2>/dev/null || true
+          echo "--- ndk ---"; ls "$SDK/ndk" 2>/dev/null || true
+      - name: Samakan versi NDK
+        working-directory: work/project
+        run: |
+          set -e
+          NDK="${ANDROID_NDK_VERSION:-28.2.13676358}"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "ndk;$NDK" >/dev/null 2>&1 || echo "NDK $NDK belum bisa dipasang (Gradle akan coba unduh sendiri)"
+          fi
+          for f in android/app/build.gradle android/app/build.gradle.kts; do
+            [ -f "$f" ] || continue
+            if grep -q 'ndkVersion' "$f"; then
+              # [SDK-AUTO-v1] JANGAN timpa ndkVersion yang sudah ditentukan project
+              # (base lama butuh NDK 25/26). Hanya dipasang lewat langkah di atas.
+              echo "ndkVersion project dipertahankan";
+            else
+              sed -i "0,/android {/s//android {\n    ndkVersion \"$NDK\"/" "$f"
+            fi
+            echo "--- $f ---"; grep -n 'ndkVersion' "$f" || true
+          done
+
+      # [ANDROIDX-GUARD-v1] Banyak base (terutama "phising"/template lama)
+      # belum punya android.useAndroidX di gradle.properties. Tanpa ini Gradle
+      # gagal: "Configuration contains AndroidX dependencies but the
+      # android.useAndroidX property is not enabled". Ditambahkan otomatis di
+      # sini supaya build tidak gagal karena satu baris properti.
+      - name: Pastikan AndroidX aktif
+        run: |
+          set -e
+          # [ANDROIDX-GUARD-v2] Tulis ke SEMUA gradle.properties project + global.
+          # Error yang dicegah:
+          #   "AndroidX must be enabled when Jetifier is enabled."
+          paksa_properti() {
+            F="$1"
+            [ -f "$F" ] || return 0
+            touch "$F"
+            # [DSH-DEXPROP-v1] opsi ini DIHAPUS di AGP 8.3+ -> build gagal
+            sed -i -E "/^[[:space:]]*android\.enableDexingArtifactTransform[[:space:]]*=/d" "$F"
+            sed -i -E "/^[[:space:]]*android\.useAndroidX[[:space:]]*=/d" "$F"
+            sed -i -E "/^[[:space:]]*android\.enableJetifier[[:space:]]*=/d" "$F"
+            printf "\nandroid.useAndroidX=true\nandroid.enableJetifier=true\n" >> "$F"
+            echo "--- $F ---"
+            grep -E "android\.(useAndroidX|enableJetifier)" "$F" || true
+          }
+
+          JUMLAH=0
+          while IFS= read -r -d '' F; do
+            paksa_properti "$F"
+            JUMLAH=$((JUMLAH + 1))
+          done < <(find work/project -maxdepth 5 -name "gradle.properties" -type f -print0 2>/dev/null)
+
+          mkdir -p "$HOME/.gradle"
+          paksa_properti "$HOME/.gradle/gradle.properties"
+
+          if [ "$JUMLAH" -eq 0 ]; then
+            echo "PERINGATAN: tidak ada gradle.properties di project; properti global tetap dipakai."
+          else
+            echo "gradle.properties diperbaiki: $JUMLAH file + global"
+          fi
+      # [DSH-GH-MEM-v1] Daemon Gradle mati di runner 7GB (OOM/Killed):
+      # "Gradle build daemon disappeared unexpectedly". Batasi memori + worker.
+      - name: Setelan memori Gradle (runner 7GB)
+        run: |
+          set -e
+          ROOT="work/project"
+          [ -f "$ROOT/pubspec.yaml" ] || { G="$(find work/project -maxdepth 3 -name gradlew -type f -print -quit || true)"; [ -n "$G" ] && ROOT="$(dirname "$G")"; }
+          for F in "$ROOT/android/gradle.properties" "$ROOT/gradle.properties"; do
+            [ -f "$F" ] || continue
+            sed -i -E "/^[[:space:]]*org\.gradle\.(jvmargs|daemon|workers\.max|parallel|vfs\.watch|caching)[[:space:]]*=/d" "$F" || true
+            sed -i -E "/^[[:space:]]*kotlin\.compiler\.execution\.strategy[[:space:]]*=/d" "$F" || true
+            printf "\norg.gradle.daemon=false\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\norg.gradle.workers.max=2\norg.gradle.parallel=false\norg.gradle.vfs.watch=false\nkotlin.compiler.execution.strategy=in-process\n" >> "$F"
+            echo "--- $F ---"; grep -E "org.gradle|kotlin.compiler" "$F" || true
+          done
+      - name: Build APK
+        env:
+          BUILD_TYPE: ${{ fromJSON(inputs.payload).buildType }}
+        run: |
+          set -e
+          cd work/project
+
+          # [BUILD-ROOT-v1] Cari root project. ZIP kadang berisi satu folder induk
+          # atau ternyata project NATIVE (tanpa pubspec.yaml) walau workflow ini
+          # dipilih karena projectType dari bot = flutter.
+          ROOT="."
+          if [ ! -f pubspec.yaml ]; then
+            CAND="$(find . -maxdepth 3 -name pubspec.yaml -not -path '*/build/*' -not -path './.git/*' | head -1 || true)"
+            if [ -n "$CAND" ]; then ROOT="$(dirname "$CAND")"; fi
+          fi
+
+          if [ -f "$ROOT/pubspec.yaml" ]; then
+            cd "$ROOT"
+            echo "🔥 Flutter project: $(pwd)"
+            flutter pub get
+
+            # [GRADLE-COMPAT-v1] Flutter baru (3.50.x) menolak Gradle < 9.3.1
+            # walau project masih memakai AGP lama. Coba build normal dulu;
+            # kalau error-nya khusus batas versi Gradle, ulangi dengan flag
+            # resmi Flutter (--android-skip-build-dependency-validation).
+            LOG=/tmp/flutter_build.log
+            set +e
+            # [DSH-MVN-RETRY-v1] Maven Central bisa membalas 429 (Too Many
+            # Requests) karena IP runner dipakai bersama. Ulangi otomatis.
+            STATUS=1
+            PERCOBAAN=1
+            while [ "$PERCOBAAN" -le 3 ]; do
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                flutter build apk --debug 2>&1 | tee "$LOG"
+              else
+                flutter build apk --release --target-platform android-arm,android-arm64 2>&1 | tee "$LOG"
+              fi
+              STATUS=${PIPESTATUS[0]}
+              if [ "$STATUS" -eq 0 ]; then break; fi
+              if grep -qiE "429|Too Many Requests|Gradle threw an error while downloading artifacts|Could not (GET|download|resolve)" "$LOG" && [ "$PERCOBAAN" -lt 3 ]; then
+                JEDA=$((PERCOBAAN * 20))
+                echo "??Maven/artifact gagal diunduh (429/jaringan) ??coba lagi ${PERCOBAAN}/3 dalam ${JEDA} dtk..."
+                sleep "$JEDA"
+                PERCOBAAN=$((PERCOBAAN + 1))
+                continue
+              fi
+              break
+            done
+            set -e
+
+            if [ "$STATUS" -ne 0 ] && grep -qiE "lower than Flutter's minimum supported version|dependency-validation" "$LOG"; then
+              echo "↻ Gradle project lebih tua dari batas Flutter — ulangi dengan --android-skip-build-dependency-validation"
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                flutter build apk --debug --android-skip-build-dependency-validation
+              else
+                flutter build apk --release --target-platform android-arm,android-arm64 --android-skip-build-dependency-validation
+              fi
+            elif [ "$STATUS" -ne 0 ]; then
+              # [FLUTTER-PIN-v1] AGP project terlalu tua untuk plugin Flutter ini.
+              # Beri petunjuk jelas di log supaya tidak bingung.
+              if grep -qiE "getDefaultConfig|ApplicationDefaultConfig" "$LOG"; then
+                echo "❌ AGP project lebih tua dari yang didukung Flutter $(flutter --version | head -1)"
+                echo "   Solusi: set repository variable FLUTTER_VERSION ke versi Flutter yang lebih lama"
+                echo "   (mis. 3.24.5) di Settings -> Variables, lalu jalankan ulang."
+              fi
+              exit "$STATUS"
+            fi
+          else
+            echo "☕ Tidak ada pubspec.yaml — fallback ke Gradle native"
+            GRADLE="$(find . -maxdepth 3 -name gradlew -type f | head -1 || true)"
+            if [ -z "$GRADLE" ]; then
+              echo "❌ ERROR: pubspec.yaml maupun gradlew tidak ditemukan di work/project"
+              ls -la
+              exit 1
+            fi
+            cd "$(dirname "$GRADLE")"
+            chmod +x gradlew
+            echo "🚀 Native project: $(pwd)"
+            # [DSH-MVN-RETRY-v1] Retry untuk 429 / gagal unduh artifact
+            NG=1
+            set +e
+            while [ "$NG" -le 3 ]; do
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                ./gradlew assembleDebug --no-daemon --stacktrace -Pandroid.useAndroidX=true -Pandroid.enableJetifier=true 2>&1 | tee /tmp/native_build.log
+              else
+                ./gradlew assembleRelease --no-daemon --stacktrace -Pandroid.useAndroidX=true -Pandroid.enableJetifier=true 2>&1 | tee /tmp/native_build.log
+              fi
+              NS=${PIPESTATUS[0]}
+              if [ "$NS" -eq 0 ]; then break; fi
+              if grep -qiE "429|Too Many Requests|Could not (GET|download|resolve)" /tmp/native_build.log && [ "$NG" -lt 3 ]; then
+                echo "??Maven 429/jaringan ??coba lagi ${NG}/3..."
+                sleep $((NG * 20))
+                NG=$((NG + 1))
+                continue
+              fi
+              break
+            done
+            set -e
+            exit "$NS"
+          fi
+
+      - name: Kumpulkan APK
+        run: |
+          set -e
+          mkdir -p out
+          find work/project -name "*.apk" -not -name "*-unsigned.apk" -exec cp {} out/ \;
+          ls -la out
+          test "$(ls -1 out/*.apk 2>/dev/null | wc -l)" -gt 0 || { echo "Tidak ada APK hasil build"; exit 1; }
+
+      - name: Upload artifact (nama wajib apk-<jobId>)
+        uses: actions/upload-artifact@v6
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 3
